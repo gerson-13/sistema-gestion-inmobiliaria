@@ -1,0 +1,197 @@
+name: CI
+
+# Integración continua: en cada Pull Request y en cada push a main/develop
+# compila el backend, ejecuta toda la suite de pruebas contra MySQL Master y
+# Replica reales (con los scripts de esquema y datos del repositorio) y
+# construye el frontend.
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  backend:
+    name: Backend (compilación y pruebas)
+    runs-on: ubuntu-latest
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT_MASTER: "3306"
+      DB_PORT_REPLICA: "3307"
+      DB_NAME: inmobiliaria_db
+      DB_USER: root
+      DB_PASSWORD: ci-root
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # Misma arquitectura que el entorno del equipo: Master (server_id=1, escritura)
+      # y Replica (server_id=2, read_only) con replicación GTID.
+      - name: Levantar MySQL Master y Replica
+        run: |
+          docker network create red-bd
+          docker run -d --name mysql-master --network red-bd -p 3306:3306 \
+            -e MYSQL_ROOT_PASSWORD=ci-root mysql:8.0 \
+            --server-id=1 --log-bin=mysql-bin --gtid-mode=ON --enforce-gtid-consistency=ON
+          docker run -d --name mysql-replica --network red-bd -p 3307:3306 \
+            -e MYSQL_ROOT_PASSWORD=ci-root mysql:8.0 \
+            --server-id=2 --log-bin=mysql-bin --gtid-mode=ON --enforce-gtid-consistency=ON --read-only=ON
+          for n in mysql-master mysql-replica; do
+            for i in $(seq 1 60); do
+              docker exec $n mysql -uroot -pci-root -e "SELECT 1" >/dev/null 2>&1 && break
+              sleep 2
+            done
+          done
+          docker exec mysql-master mysql -uroot -pci-root -e "
+            CREATE USER 'replicador'@'%' IDENTIFIED WITH mysql_native_password BY 'ci-repl';
+            GRANT REPLICATION SLAVE ON *.* TO 'replicador'@'%';"
+          docker exec mysql-replica mysql -uroot -pci-root -e "
+            CHANGE REPLICATION SOURCE TO SOURCE_HOST='mysql-master', SOURCE_USER='replicador',
+              SOURCE_PASSWORD='ci-repl', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1;
+            START REPLICA;"
+
+      # Los scripts son UTF-8 y se cargan en utf8mb4: los textos con tilde quedan correctos.
+      - name: Cargar esquema y datos iniciales en el Master
+        run: |
+          docker exec mysql-master mysql -uroot -pci-root -e \
+            "CREATE DATABASE inmobiliaria_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+          for f in schema_v1.sql data.sql schema_tickets.sql data_tickets.sql; do
+            echo "Ejecutando $f"
+            docker exec -i mysql-master mysql -uroot -pci-root --default-character-set=utf8mb4 inmobiliaria_db < backend/$f
+          done
+          # Verificación: ningún nombre debe tener doble codificación (Ã = C3 83 en UTF-8)
+          n=$(docker exec mysql-master mysql -N -uroot -pci-root inmobiliaria_db -e \
+            "SELECT COUNT(*) FROM usuarios WHERE HEX(nombre) LIKE '%C383%'")
+          echo "Nombres con doble codificación: $n"
+          [ "$n" = "0" ]
+
+      - name: Verificar replicación
+        run: |
+          for i in $(seq 1 30); do
+            n=$(docker exec mysql-replica mysql -N -uroot -pci-root -e \
+              "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='inmobiliaria_db'" 2>/dev/null || echo 0)
+            [ "$n" -ge 16 ] && break
+            sleep 2
+          done
+          docker exec mysql-replica mysql -uroot -pci-root -e "SHOW REPLICA STATUS\G" | grep -E "Replica_IO_Running|Replica_SQL_Running|Last_.*Error:"
+          echo "Tablas en la Replica: $n"
+          [ "$n" -ge 16 ]
+
+      - name: Generar secreto JWT temporal
+        run: echo "JWT_SECRET=$(openssl rand -base64 48)" >> "$GITHUB_ENV"
+      - name: Compilar y ejecutar pruebas
+        run: mvn -B -f backend/pom.xml verify
+      - name: Publicar reporte de pruebas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-pruebas-backend
+          path: backend/target/surefire-reports/
+          if-no-files-found: ignore
+      - name: Registros de MySQL si falla
+        if: failure()
+        run: |
+          docker logs --tail=40 mysql-master
+          docker logs --tail=40 mysql-replica
+
+  frontend:
+    name: Frontend (construcción)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: front/package-lock.json
+      - name: Instalar dependencias
+        run: npm ci
+        working-directory: front
+      - name: Construir
+        run: npm run build
+        working-directory: front
+
+  alta-disponibilidad:
+    name: Alta disponibilidad (replicación, 2 nodos + Nginx y failover)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generar .env temporal
+        run: |
+          cat > .env <<EOF2
+          DB_PASSWORD=ci-master-$(openssl rand -hex 8)
+          DB_REPLICATION_PASSWORD=ci-repl-$(openssl rand -hex 8)
+          JWT_SECRET=$(openssl rand -base64 48 | tr -d '\n')
+          EOF2
+      - name: Levantar MySQL Master y Replica
+        run: |
+          docker compose up -d --wait mysql-master mysql-replica
+          docker compose up replica-init --exit-code-from replica-init
+      - name: Verificar replicación y solo lectura de la Replica
+        run: ./scripts/verificar-replicacion.sh
+      - name: Levantar 2 nodos de la API y el balanceador
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build --wait balanceador
+          docker compose -f docker-compose.yml -f docker-compose.ha.yml ps
+      - name: Prueba de failover con tráfico continuo
+        run: |
+          set -o pipefail
+          ./scripts/prueba-failover.sh 2>&1 | tee evidencia-failover.log
+      - name: Guardar la evidencia
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencia-failover
+          path: evidencia-failover.log
+          if-no-files-found: ignore
+      - name: Registros si falla
+        if: failure()
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.ha.yml logs --tail=80 balanceador api-node-1 api-node-2
+          docker compose logs --tail=40 mysql-master mysql-replica replica-init
+
+  respaldo-automatico:
+    name: Respaldo automático (cifrado, copia inmutable y restauración)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generar .env temporal (ciclo de respaldo cada 20 s para la prueba)
+        run: |
+          cat > .env <<EOF2
+          DB_PASSWORD=ci-master-$(openssl rand -hex 8)
+          DB_REPLICATION_PASSWORD=ci-repl-$(openssl rand -hex 8)
+          JWT_SECRET=$(openssl rand -base64 48 | tr -d '\n')
+          BACKUP_PASS=ci-backup-$(openssl rand -hex 16)
+          BACKUP_INTERVALO_SEGUNDOS=20
+          EOF2
+      - name: Levantar MySQL, almacén S3 y contenedor de respaldos
+        run: |
+          docker compose up -d --wait mysql-master mysql-replica
+          docker compose up replica-init --exit-code-from replica-init
+          docker compose -f docker-compose.yml -f docker-compose.backup.yml up -d --build respaldo
+      - name: Prueba de respaldo automático, inmutabilidad y restauración desde la copia externa
+        run: |
+          set -o pipefail
+          set -a; source .env; set +a
+          ./scripts/prueba-respaldo-automatico.sh 2>&1 | tee evidencia-respaldo-automatico.log
+      - name: Registro del contenedor de respaldos
+        if: always()
+        run: docker logs inmobiliaria-respaldo > registro-contenedor-respaldo.log 2>&1 || true
+      - name: Guardar la evidencia
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencia-respaldo-automatico
+          path: |
+            evidencia-respaldo-automatico.log
+            registro-contenedor-respaldo.log
+          if-no-files-found: ignore
+      - name: Registros si falla
+        if: failure()
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.backup.yml logs --tail=60 respaldo almacen-s3
+          docker compose logs --tail=40 mysql-master
